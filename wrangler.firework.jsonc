@@ -1,0 +1,11 @@
+{
+  "name": "quick-canvas-firework",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  // The Deploy to Cloudflare button creates this KV namespace for you (no id needed).
+  "kv_namespaces": [{ "binding": "OAUTH_KV" }],
+  // Richie's hosted copy for friends (Firework mode).
+  "vars": { "MODE": "firework", "CANVAS_HOST": "ucr.instructure.com" },
+  "observability": { "logs": { "enabled": false } }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "quick-canvas-guardian",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  // The Deploy to Cloudflare button creates this KV namespace for you (no id needed).
+  "kv_namespaces": [{ "binding": "OAUTH_KV" }],
+  // A student's own copy. Richie's hosted copy deploys with:  npx wrangler deploy -c wrangler.firework.jsonc
+  "vars": { "MODE": "self", "CANVAS_HOST": "ucr.instructure.com" },
+  "observability": { "logs": { "enabled": false } }
+}
