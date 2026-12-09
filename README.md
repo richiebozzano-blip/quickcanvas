@@ -19,7 +19,7 @@ Richie (Firework mode, Node 20+):
     npx wrangler deploy -c wrangler.firework.jsonc
 Put the resulting https://quick-canvas-firework.<account>.workers.dev address in `FIREWORK_URL` in portal/app.html.
 
-Then in Claude: Settings → Connectors → Add custom connector → name "Quick Canvas Canvas",
+Then in Claude: Settings → Connectors → Add custom connector → name "Quick-canvas-cloud-guardian MCP" (exactly; Quick Canvas finds it by this name),
 URL https://<your-worker>.workers.dev/mcp → Connect → paste your Canvas token on the guardian page.
 
 ## Status

@@ -26,7 +26,7 @@ interface Props {
   name: string;
 }
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const esc = (v: unknown) => String(v ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const host = (env: Env) => {
   const h = (env.CANVAS_HOST || 'ucr.instructure.com').toLowerCase();
@@ -49,7 +49,7 @@ async function canvasGet(env: Env, token: string, path: string, all = false): Pr
     const r = await fetch(u.toString(), {
       method: 'GET',
       redirect: 'manual',
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'User-Agent': `QuickCanvasGuardian/${VERSION} (+https://github.com/richiebozzano-blip/quickcanvas)` },
     });
     if (r.status !== 200) throw new CanvasError(r.status);
     const body = await r.json();
@@ -79,34 +79,61 @@ const TOOLS = [
 ];
 
 async function runTool(env: Env, p: Props, name: string) {
-  const courses = (await canvasGet(env, p.token, '/api/v1/courses?enrollment_state=active&per_page=100', true)).filter(
+  if (name === 'whoami') {
+    const courses = (await canvasGet(env, p.token, '/api/v1/courses?enrollment_state=active&per_page=100', true)).filter(
     (c: any) => c && c.id && !c.access_restricted_by_date
   );
-  if (name === 'whoami') return { name: p.name, active_courses: courses.length, mode: env.MODE || 'self', version: VERSION };
+    return { name: p.name, active_courses: courses.length, mode: env.MODE || 'self', version: VERSION };
+  }
   if (name === 'snapshot') {
-    const out = [];
-    for (const c of courses.slice(0, 12)) {
-      const [assignments, groups] = await Promise.all([
-        canvasGet(env, p.token, `/api/v1/courses/${c.id}/assignments?include[]=submission&per_page=100`, true).catch(() => []),
-        canvasGet(env, p.token, `/api/v1/courses/${c.id}/assignment_groups?per_page=100`, true).catch(() => []),
+    /* Same shape as tools/canvas-scanner.py writes, so Quick Canvas imports it unchanged.
+       Kept under Cloudflare's 50-subrequest limit: 3 calls per course + 1 for courses + 1 for announcements. */
+    const now = Date.now();
+    const SKIP = /advis|training|orientation|sandbox|tutorial|academic integrity/i;
+    const term = (await canvasGet(env, p.token, '/api/v1/courses?enrollment_state=active&include[]=term&per_page=100', true)).filter(
+      (c: any) => {
+        if (!c || !c.id || c.access_restricted_by_date || SKIP.test(c.name || '')) return false;
+        const t = c.term || {};
+        if (t.start_at && Date.parse(t.start_at) > now) return false;
+        if (t.end_at && Date.parse(t.end_at) < now) return false;
+        return true;
+      }
+    ).slice(0, 12);
+    const strip = (h: string) =>
+      String(h || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim().slice(0, 600);
+    const snap: any = {
+      updated: new Date().toISOString(),
+      source: 'cloud-guardian',
+      courses: term.map((c: any) => ({ id: c.id, code: c.course_code || c.name, name: c.name || '', term: (c.term || {}).name || '', weighted: !!c.apply_assignment_group_weights })),
+      groups: [], assignments: [], module_items: [], announcements: [],
+    };
+    await Promise.all(term.map(async (c: any) => {
+      const cid = c.id, code = c.course_code || c.name || String(cid);
+      const [groups, assignments, modules] = await Promise.all([
+        canvasGet(env, p.token, `/api/v1/courses/${cid}/assignment_groups?per_page=100`, true).catch(() => []),
+        canvasGet(env, p.token, `/api/v1/courses/${cid}/assignments?include[]=submission&order_by=due_at&per_page=100`, true).catch(() => []),
+        canvasGet(env, p.token, `/api/v1/courses/${cid}/modules?include[]=items&per_page=100`, true).catch(() => []),
       ]);
-      out.push({
-        id: c.id,
-        code: c.course_code,
-        name: c.name,
-        groups: groups.map((g: any) => ({ id: g.id, name: g.name, weight: g.group_weight })),
-        assignments: assignments.map((a: any) => ({
-          id: a.id,
-          name: a.name,
-          due_at: a.due_at,
-          points_possible: a.points_possible,
-          group_id: a.assignment_group_id,
-          score: a.submission ? a.submission.score : null,
-          submitted: a.submission ? !!a.submission.submitted_at : false,
-        })),
-      });
+      const gname: Record<string, string> = {};
+      for (const g of groups) { gname[g.id] = g.name || ''; snap.groups.push({ course_id: cid, id: g.id, name: g.name || '', weight: g.group_weight || 0 }); }
+      for (const a of assignments) {
+        const sub = a.submission || {};
+        snap.assignments.push({ id: a.id, course_id: cid, course_code: code, name: a.name || '', due_at: a.due_at, group: gname[a.assignment_group_id] || '',
+          points: a.points_possible, state: sub.workflow_state, score: sub.score, url: a.html_url });
+      }
+      for (const m of modules) for (const it of m.items || []) if (['File', 'ExternalUrl', 'Page'].includes(it.type))
+        snap.module_items.push({ course_code: code, course_id: cid, module: m.name || '', title: it.title || '', type: it.type, content_id: it.content_id, url: it.html_url || it.external_url });
+    }));
+    if (term.length) {
+      const since = new Date(now - 14 * 86400000).toISOString();
+      const codeOf: Record<string, string> = {};
+      for (const c of term) codeOf[`course_${c.id}`] = c.course_code || c.name;
+      const q = term.map((c: any) => `context_codes[]=course_${c.id}`).join('&');
+      const anns = await canvasGet(env, p.token, `/api/v1/announcements?${q}&start_date=${encodeURIComponent(since)}&per_page=50`, true).catch(() => []);
+      for (const n of anns) snap.announcements.push({ course_code: codeOf[n.context_code] || '', title: n.title || '', posted_at: n.posted_at, message_text: strip(n.message) });
     }
-    return { generated_at: new Date().toISOString(), courses: out };
+    return snap;
   }
   throw new Error('unknown tool');
 }
@@ -213,24 +240,33 @@ async function authorize(req: Request, env: Env): Promise<Response> {
       const denied = await oauth.denyConsent(req, handle);
       return new Response(null, { status: 302, headers: denied.headers });
     }
-    const token = String(form.get('canvas_token') || '').trim();
+    const token = String(form.get('canvas_token') || '').replace(/\s+/g, '');
     let me: any = null;
-    if (/^\d{3,6}~[A-Za-z0-9]{40,}$/.test(token)) {
+    let why = '';
+    if (!/^\d{2,8}~[A-Za-z0-9]{20,}$/.test(token)) {
+      why = `That doesn't look like a Canvas token (it should be a number, a ~, then a long string of letters and numbers; you pasted ${token.length} characters${token.includes('~') ? '' : ' with no ~'}). Copy only the token from the box Canvas shows.`;
+    } else {
       try {
         me = await canvasGet(env, token, '/api/v1/users/self');
-      } catch {
-        me = null;
+      } catch (e) {
+        const st = e instanceof CanvasError ? e.status : 0;
+        why =
+          st === 401
+            ? 'Canvas says this token is invalid, expired or deleted (401). Make a new one and paste it right away.'
+            : st
+              ? `Canvas answered with an error (${st}). This may be Canvas blocking the server; tell Richie the number.`
+              : 'The guardian could not reach Canvas. Tell Richie.';
       }
     }
     if (!me || !me.id) {
       // The handle stays valid for a retry; nothing was stored.
       return new Response(
-        page('Connect Canvas', `<h1>That token didn't work</h1><p class="err">Canvas didn't accept it. Make a new token and paste only the token string. Then go back and try again.</p>`),
+        page('Connect Canvas', `<h1>That token didn't work</h1><p class="err">${esc(why || 'Canvas did not return your account.')}</p><p>Go back and try again.</p>`),
         { status: 400, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
       );
     }
     const approved = await oauth.approveConsent(req, handle, { scope: ['mcp:read', 'offline_access'] });
-    const userId = `canvas:${host(env)}:${me.id}`;
+    const userId = `canvas-${host(env).replace(/[^a-z0-9.-]/g, '')}-${me.id}`; // the library forbids ':'
     const { redirectTo } = await oauth.completeAuthorization({
       request: approved.request,
       userId,
