@@ -26,7 +26,7 @@ interface Props {
   name: string;
 }
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const esc = (v: unknown) => String(v ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const host = (env: Env) => {
   const h = (env.CANVAS_HOST || 'ucr.instructure.com').toLowerCase();
@@ -76,9 +76,44 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
+  {
+    name: 'weather',
+    description: 'Current weather and today\'s high and low at UC Riverside, from the National Weather Service. Uses no Canvas data.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
 ];
 
+/* Weather: National Weather Service forecast for UCR (grid SGX 60,70). Fixed URLs, GET only, never sends the Canvas token. */
+const NWS = 'https://api.weather.gov/gridpoints/SGX/60,70';
+async function nwsGet(path: string): Promise<any> {
+  const r = await fetch(NWS + path, {
+    method: 'GET',
+    headers: { Accept: 'application/geo+json', 'User-Agent': `QuickCanvasGuardian/${VERSION} (+https://github.com/richiebozzano-blip/quickcanvas)` },
+    cf: { cacheTtl: 900, cacheEverything: true },
+  } as RequestInit);
+  if (!r.ok) throw new Error('weather ' + r.status);
+  return r.json();
+}
+async function weather() {
+  const [hourly, daily] = await Promise.all([nwsGet('/forecast/hourly'), nwsGet('/forecast')]);
+  const now = (hourly.properties?.periods || [])[0] || {};
+  const periods: any[] = daily.properties?.periods || [];
+  const day = periods.find((x) => x.isDaytime), night = periods.find((x) => !x.isDaytime);
+  const today = String(now.startTime || '').slice(0, 10);
+  return {
+    place: 'Riverside',
+    temp: now.temperature ?? null,
+    unit: now.temperatureUnit || 'F',
+    conditions: now.shortForecast || '',
+    high: day && String(day.startTime).slice(0, 10) === today ? day.temperature : null,
+    low: night ? night.temperature : null,
+    updated: hourly.properties?.updateTime || '',
+  };
+}
+
 async function runTool(env: Env, p: Props, name: string) {
+  if (name === 'weather') return weather();
   if (name === 'whoami') {
     const courses = (await canvasGet(env, p.token, '/api/v1/courses?enrollment_state=active&per_page=100', true)).filter(
     (c: any) => c && c.id && !c.access_restricted_by_date
@@ -179,7 +214,9 @@ const mcpHandler = {
                 ? 'Canvas rejected the saved token (expired or deleted). Open the guardian page and replace it.'
                 : s
                   ? `Canvas error ${s}.`
-                  : 'Could not reach Canvas.';
+                  : name === 'weather'
+                    ? 'Could not reach the weather service.'
+                    : 'Could not reach Canvas.';
             return rpc(m.id, { content: [{ type: 'text', text }], isError: true });
           }
         }
